@@ -11,6 +11,29 @@
 #include <linux/kfifo.h>
 #include <linux/jiffies.h>
 
+// MARCSTATE value of the IDLE state (datasheet table 32)
+#define MARCSTATE_IDLE 0x01
+// Upper limit for reaching IDLE after SIDLE. Without calibration this takes 0.25 bit times at most (datasheet table 34)
+#define IDLE_TIMEOUT_MS 5
+
+/*
+* Wait until the device has reached IDLE after SIDLE.
+* FS_AUTOCAL (MCSM0) calibrates only when going from IDLE to RX or TX, so there is no calibration to wait for here.
+*
+* Arguments:
+*   cc1101: device struct
+*/
+static void wait_for_idle(cc1101_t* cc1101){
+    unsigned long timeout = jiffies + msecs_to_jiffies(IDLE_TIMEOUT_MS);
+
+    while((cc1101_spi_read_status_register(cc1101, MARCSTATE).data & 0x1F) != MARCSTATE_IDLE){
+        if(time_after(jiffies, timeout)){
+            CC1101_DEBUG(cc1101, "IDLE not reached");
+            return;
+        }
+    }
+}
+
 /*
 *   Change the hardware and driver state. Delays based on the state transition times in the datasheet
 *
@@ -29,11 +52,11 @@ static void change_state(cc1101_t* cc1101, cc1101_mode_t to){
             switch(cc1101->mode) {
                 case MODE_TX:
                     CC1101_DEBUG(cc1101, "TX -> IDLE");
-                    delay = TIME_TX_TO_IDLE_CAL;
+                    delay = 0; // see wait_for_idle
                     break;
                 case MODE_RX:
                     CC1101_DEBUG(cc1101, "RX -> IDLE");
-                    delay = TIME_RX_TO_IDLE_CAL;
+                    delay = 0; // see wait_for_idle
                     break;
                 case MODE_IDLE:
                     CC1101_DEBUG(cc1101, "IDLE -> IDLE");
@@ -87,7 +110,12 @@ static void change_state(cc1101_t* cc1101, cc1101_mode_t to){
     // Send the command via SPI
     cc1101->mode = to;
     cc1101_spi_send_command(cc1101, command);
-    udelay(delay);
+    if(to == MODE_IDLE){
+        wait_for_idle(cc1101);
+    }
+    else {
+        udelay(delay);
+    }
 }
 
 /*
@@ -137,8 +165,6 @@ void cc1101_rx(cc1101_t* cc1101)
 }
 
 # ifndef RXONLY
-// MARCSTATE value of the IDLE state (datasheet table 32)
-#define MARCSTATE_IDLE 0x01
 // TXFIFO_UNDERFLOW: transmission has stopped, the caller flushes the TX FIFO
 #define MARCSTATE_TXFIFO_UNDERFLOW 0x16
 // Upper limit for waiting until the last bytes have left the modulator. Normally a few byte times
@@ -367,6 +393,58 @@ void cc1101_reset(cc1101_t* cc1101)
 // This value is used to set a timer that ensures the interrupt handler will trigger and unlock the device if this occurs.
 #define RX_TIMEOUT_MS 1000
 
+// RX FIFO level that raises GDO2 (FIFOTHR 0x47)
+#define RX_FIFO_THRESHOLD 32
+
+/*
+* Wait for the end of a packet whose last bytes do not reach the RX FIFO threshold any more.
+* RX runs in infinite length mode, so the next interrupt would only come after enough bytes of noise had followed the
+* packet (up to 31 byte times, 2.5 ms at 100 kBaud). The start of a packet sent directly afterwards was missed.
+*
+* Arguments:
+*   cc1101: device struct
+*
+* Returns:
+*   RXBYTES: at least bytes_remaining if the packet is complete, > FIFO_LEN on overflow, less on timeout
+*/
+static unsigned char wait_for_rx_end(cc1101_t* cc1101){
+    unsigned long timeout = jiffies + msecs_to_jiffies(RX_TIMEOUT_MS);
+    unsigned char rx_bytes;
+
+    do {
+        rx_bytes = cc1101_spi_read_status_register(cc1101, RXBYTES).data;
+        if(rx_bytes >= cc1101->bytes_remaining){
+            break;
+        }
+        usleep_range(40, 80);
+    } while(time_before(jiffies, timeout));
+
+    return rx_bytes;
+}
+
+/*
+* Drop the current packet after an RX error and wait for the next one
+*
+* Arguments:
+*   cc1101: device struct
+*/
+static void restart_rx(cc1101_t* cc1101){
+    // Flush the RXFIFO
+    cc1101_flush_rx_fifo(cc1101);
+
+    // Reset SYNC_MODE to the value from the config
+    cc1101_spi_write_config_register(cc1101, MDMCFG2, cc1101_get_mdmcfg2(&cc1101->rx_config.common, &cc1101->rx_config));
+
+    // Put the device back into receive mode ready to receive the next packet
+    change_state(cc1101, MODE_RX);
+
+    // Unlock mutex (only held while a packet is in progress) and reset packet count
+    if(cc1101->bytes_remaining != 0){
+        cc1101->bytes_remaining = 0;
+        mutex_unlock(&cc1101->device_lock);
+    }
+}
+
 /*
 * Interrupt handler function called when the device raises GDO2
 * The default receive configuration instructs it to raise GDO2 when the RX FIFO has received x bytes 
@@ -397,22 +475,13 @@ irqreturn_t cc1101_rx_interrupt(int irq, void *handle)
         // If an overflow has occured part of the packet will have been missed, so reset and wait for the next packet
         if(rx_bytes > FIFO_LEN) {
             CC1101_ERROR(cc1101, "RXFIFO Overflow. If this error persists, decrease baud rate");
-            
-            // Flush the RXFIFO
-            cc1101_flush_rx_fifo(cc1101);
+            restart_rx(cc1101);
+            return IRQ_HANDLED;
+        }
 
-            // Reset SYNC_MODE to the value from the config
-            cc1101_spi_write_config_register(cc1101, MDMCFG2, cc1101_get_mdmcfg2(&cc1101->rx_config.common, &cc1101->rx_config));
-
-            // Put the device back into receive mode ready to receive the next packet
-            change_state(cc1101, MODE_RX);
-
-            // Unlock mutex (only held while a packet is in progress) and reset packet count
-            if(cc1101->bytes_remaining != 0){
-                cc1101->bytes_remaining = 0;
-                mutex_unlock(&cc1101->device_lock);
-            }
-
+        // GDO2 rose again while the previous packet was being finished, its bytes are already read: not a new packet.
+        // (Treating it as one left the RX timeout running, "RX Interrupt Missed" every second until the next packet)
+        if(cc1101->bytes_remaining == 0 && rx_bytes == 0){
             return IRQ_HANDLED;
         }
 
@@ -468,6 +537,19 @@ irqreturn_t cc1101_rx_interrupt(int irq, void *handle)
             // Decrement the number of bytes left to receive in the packet
             cc1101->bytes_remaining = cc1101->bytes_remaining - (rx_bytes - 1);
 
+            // The rest of the packet does not reach the threshold: no interrupt at its end, so wait for it here
+            if(cc1101->bytes_remaining < RX_FIFO_THRESHOLD){
+                del_timer(&cc1101->rx_timeout);
+                rx_bytes = wait_for_rx_end(cc1101);
+                if(rx_bytes > FIFO_LEN || rx_bytes < cc1101->bytes_remaining){
+                    CC1101_ERROR(cc1101, "End of packet not received (RXBYTES 0x%02x)", rx_bytes);
+                    change_state(cc1101, MODE_IDLE);
+                    restart_rx(cc1101);
+                    return IRQ_HANDLED;
+                }
+                goto packet_complete;
+            }
+
             //  Restart the timer for how long we should wait for another interrupt to arrive
             mod_timer(&cc1101->rx_timeout, jiffies + msecs_to_jiffies(RX_TIMEOUT_MS));
 
@@ -475,6 +557,7 @@ irqreturn_t cc1101_rx_interrupt(int irq, void *handle)
         }
         // Received a number of bytes greater than or equal to the number left in the packet 
         else {
+packet_complete:
             del_timer(&cc1101->rx_timeout);
 
             CC1101_DEBUG(cc1101, "Received %d Bytes, Read %d Bytes, %d Bytes Remaining", rx_bytes, cc1101->bytes_remaining, 0); 
