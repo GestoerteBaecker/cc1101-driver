@@ -240,7 +240,7 @@ static void tx_multi(cc1101_t* cc1101, const char* buf, size_t len){
         // Check for underflow, exit 
         // Caller will change state to IDLE and flush the TXFIFO, so handle the error by returning
         if(tx_bytes > FIFO_LEN) {
-            CC1101_DEBUG(cc1101, "TXFIFO Underflow, Aborting Transmission");
+            dev_err_ratelimited(&cc1101->spi->dev, "TXFIFO underflow, packet not sent completely\n");
             return;
         }
         
@@ -272,7 +272,7 @@ static void tx_multi(cc1101_t* cc1101, const char* buf, size_t len){
         // Check for underflow, this shouldn't occur in fixed length mode.
         // Caller will change state to IDLE and flush the TXFIFO, so handle the error by exiting the loop
         if(bytes_remaining > FIFO_LEN){ 
-            CC1101_DEBUG(cc1101, "TXFIFO Underflow");
+            dev_err_ratelimited(&cc1101->spi->dev, "TXFIFO underflow, packet not sent completely\n");
             break;
         }
 
@@ -315,7 +315,7 @@ static void tx_single(cc1101_t* cc1101, const char* buf, size_t len)
         // Check for underflow, this shouldn't occur in fixed length mode.
         // Handle the error by exiting the loop, as the device will be sent to idle afterwards anyway
         if(bytes_remaining > FIFO_LEN){ 
-            CC1101_DEBUG(cc1101, "TXFIFO Underflow");
+            dev_err_ratelimited(&cc1101->spi->dev, "TXFIFO underflow, packet not sent completely\n");
             break;
         }
 

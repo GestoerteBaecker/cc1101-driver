@@ -11,6 +11,13 @@
 #include "cc1101.h"
 #include <linux/mutex.h>
 #include <linux/timer.h>
+#include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+#define del_timer timer_delete
+#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+#define from_timer timer_container_of
+#endif
 #include <linux/workqueue.h>
 #include <linux/gpio/consumer.h>
 #include <linux/wait.h>
