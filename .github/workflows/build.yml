@@ -1,0 +1,47 @@
+# N15: uebersetzt den Treiber (nur kompilieren, ohne Funkmodul). Ein neuer Kernel hat schon einmal Funktionen geaendert, das fiel erst auf dem Pi auf.
+# - Raspberry Pi: der Kernel, den Raspberry Pi OS Bookworm gerade ausliefert (wie auf piServer und piGarden)
+# - Ubuntu: neuerer Kernel als Vorwarnung
+# Woechentlich, weil neue Kernel ohne Aenderung in diesem Repo erscheinen.
+name: Treiber bauen
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+jobs:
+  raspberry-pi:
+    runs-on: ubuntu-24.04-arm
+    container: debian:bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Kernel-Header von Raspberry Pi OS installieren
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl gnupg make gcc
+          curl -fsSL https://archive.raspberrypi.com/debian/raspberrypi.gpg.key | gpg --dearmor -o /usr/share/keyrings/raspberrypi.gpg
+          echo "deb [signed-by=/usr/share/keyrings/raspberrypi.gpg] https://archive.raspberrypi.com/debian/ bookworm main" > /etc/apt/sources.list.d/raspi.list
+          apt-get update
+          apt-get install -y --no-install-recommends linux-headers-rpi-v8
+      - name: Treiber uebersetzen
+        run: |
+          KDIR=$(ls -d /lib/modules/*-rpi-v8/build | sort -V | tail -1)
+          echo "Kernel: $KDIR"
+          make KDIR="$KDIR"
+          test -f cc1101.ko
+
+  ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Treiber uebersetzen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y linux-headers-generic-hwe-24.04
+          KDIR=$(ls -d /lib/modules/*-generic/build | sort -V | tail -1)
+          echo "Kernel: $KDIR"
+          make KDIR="$KDIR"
+          test -f cc1101.ko
